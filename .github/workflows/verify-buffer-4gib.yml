@@ -1,0 +1,69 @@
+name: Verify large buffer string writes
+
+on:
+  push:
+    branches:
+      - verify-baseline
+      - verify-fix
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          gcc --version | head -1
+          python3 --version
+          nproc
+          free -g | head -2
+      - name: Install ccache
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ github.ref_name }}-
+      - name: Configure
+        run: ./configure --ninja --error-on-warn
+        env:
+          CC: ccache gcc
+          CXX: ccache g++
+      - name: Build
+        run: make -j"$(nproc)" node
+        env:
+          CC: ccache gcc
+          CXX: ccache g++
+      - name: Node version
+        run: ./node -p "process.version + ' ' + process.arch"
+      - name: Reproduce string write abort
+        continue-on-error: true
+        run: |
+          cat > /tmp/repro-write.js <<'JS'
+          const big = Buffer.alloc(2 ** 32 + 4096);
+          let n = 0;
+          for (const enc of ['latin1', 'utf8', 'ascii']) {
+            for (let i = 0; i < 300000; i++) n += big.write('abc', i & 1023, enc);
+            for (let i = 0; i < 300000; i++) n += big.write('xyz', 2 ** 32 + 32, enc);
+          }
+          const at = (o) => big.toString('latin1', o, o + 3);
+          console.log('survived', n, JSON.stringify({ low: at(32), high: at(2 ** 32 + 32) }));
+          JS
+          ./node /tmp/repro-write.js
+      - name: New pummel test
+        run: python3 tools/test.py -p actions pummel/test-buffer-large-size-write-string pummel/test-webstream-byob-large-offset
+      - name: Related existing tests
+        run: >
+          python3 tools/test.py -p actions
+          parallel/test-buffer-*
+          parallel/test-whatwg-readablebytestream*
+          parallel/test-stream-*
+          pummel/test-buffer-*
